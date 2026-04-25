@@ -1,234 +1,92 @@
-/*
-   Sterilizer puzzle with MQTT support
-
-   In this puzzle, players must adjust three rotary switches to the correct values
-   and flip the toggle switch in order to sterilize the test sample before the
-   door will release and grant the players one test sample.
-    ****DATE***** | ****NAME**** | ****DESCRIPTION****
-     2024-04-06   |  R. Nelson   | Initial version to replace Arduino IDE code   
-     2024-04-20   |  R. Nelson   | Bug fixes and code cleanup - Tested and working
-     2024-10-11   |  R. Nelson   | Added WIFI and MQTT reconnect logic
-*/
+//+------------------------------------------------------------------------
+//
+// Two Feathers LLC - (c) 2024 Robert Nelson. All Rights Reserved.
+//
+// File: main.cpp (Created for the Sterilizer Puzzle as part of the Lab Rats Escape Room)
+//
+// Description:
+//
+//      The Sterilizer puzzle is solved when three rotary knobs and one push-button 
+//      are positioned correctly. The controls are wired in series, so the ESP32 
+//      only needs to monitor a single digital input using INPUT_PULLUP. 
+//
+//      When the input is pulled LOW (all switches in the correct position), 
+//      the puzzle is considered solved. This triggers the flames and pump 
+//      relays, releases the magnetic lock, and changes the LED pattern. 
+//
+//      A reset command (from MQTT or game master) returns the puzzle to the 
+//      unsolved state and restores initial outputs.
+//
+// History:         
+//      2024-01-01   Robert Nelson   Initial Release
+//      2025-08-17   Robert Nelson   Rewrite to single input (series-wired switches)
+//
+//+------------------------------------------------------------------------
 
 // Includes
-
+#include <WiFiFunctions.h>
 #include <Arduino.h>
-#include "arduino_secrets.h"
-#include <PubSubClient.h>
-#include <SoftwareSerial.h>
-#include <WiFi.h>
-#include <FastLED.h>
+#include "esp_secrets.h"
 #include <SPI.h>
+#include "MqttCommandLookup.h"
+#include "lights.h"
+#include "esp_system.h"
 
-
-// Wifi connection data is in arduino_secrets.h
-///////please enter your sensitive data in the Secret tab/arduino_secrets.h
-char ssid[] = SECRET_SSID;        // your network SSID (name)
-char pass[] = SECRET_PASS;    // your network password (use for WPA, or use as key for WEP)
-int status = WL_IDLE_STATUS;     // the WiFi radio's status
-
-
-// Create instances of the FastLED library, the Wifi client, and the MQTT client
-WiFiClient wifiClient;
-PubSubClient MQTTclient(wifiClient);
+// MQTT topics and IDs
+const char DeviceTopic[] = "ToDevice/Sterilizer";
+const char HostTopic[] = "ToHost/Sterilizer";
+const char deviceID[] = "Sterilizer";
 
 // DEFINES
 #define DEBUG
-#define NUM_LEDS 17
+#define NUM_LEDS 22
+const int StripPin = 14; // Pin for the NeoPixel strip
 
-CRGB leds[NUM_LEDS];
+NeoPatterns leds(NUM_LEDS, StripPin, NEO_GRB + NEO_KHZ800, nullptr); // Initialize NeoPatterns with 22 LEDs, pin 14, and GRB color order
 
 // Function Declarations
 void onSolve();
 void onReset();
-void mqttCallback(char*, byte*, unsigned int);
+void mqttCallback(char *, byte *, unsigned int);
 void mqttSetup();
 void mqttLoop();
-//void publish();
-void millisdelay(long);
-void allonehue (CRGB thehue);
-void fadeall();
-void looper (CRGB themainhue);
 void wifiSetup();
 void checkWiFi();
-void checkMQTT();
-void updateLEDs();
-
-
+void onLock();
+void onUnlock();
 
 // CONSTANTS
 int Rotary = 27;
-const int Pump = 25;
+const int Pump = 26;
 const int Flames = 33;
-const int MagLock = 26;
+const int MagLock = 25;
+
 int LedBright = 120;
 
-//WIFI Settings
-// MAC Address of this device
-//const byte mac[] = { 0x84, 0xCC, 0xA8, 0x2F, 0xEF, 0xF8 };
+bool solveTriggered = false; // Flag to indicate if the solve sequence has been triggered
+bool ledSequenceStarted = false; // Flag to indicate if the LED sequence has started
 
-// IP address of the machine on the network running the MQTT broker
-const char* mqttServerIP = "10.1.10.55";
+unsigned long lastSolveAttempt = 0;
+const unsigned long debounceTime = 500; // milliseconds
 
-// Unique name of this device, used as client ID to connect to MQTT server
-// and also topic name for messages published to this device
-const char DeviceTopic[] = "ToDevice/Sterilizer";
-const char hostTopic[] = "ToHost/Sterilizer";
-const char* deviceID = "Sterilizer";
-const unsigned long wifiTimeout = 120000; // 2 minutes
-const unsigned long mqttTimeout = 120000; // 2 minutes
+unsigned long solveStart = 0; // Timer for solve sequence
 
-bool wifiTimedOut = false;
-bool mqttTimedOut = false;
-bool wifiConnected = false;
-bool mqttConnected = false;
 
-// Add these state variables to track the previous connection status
-bool previousWifiStatus = false;
-bool previousMqttStatus = false;
+enum PuzzleState
+{
+  Initializing,
+  Running,
+  Solved
+};
 
-// Timers for reconnection attempts
-unsigned long lastWiFiAttempt = 0;
-unsigned long lastMQTTAttempt = 0;
-
-// Global Variables
-long lastMsgTime = 0; // The time (from millis()) when the last MQTT message was received
-char msg[64]; // A buffer to hold messages to be sent or received
-char topic[32]; // The topic in which to publish a message
-int pulseCount = 0; // Counter for number of heartbear pulses sent
-
-//int Solved = 0;
-
-enum PuzzleState{Initializing, Running, Solved};
 PuzzleState puzzle = Initializing;
 
-
-// WiFi and MQTT Functions
-void wifiSetup() {
-  Serial.println("Connecting to WiFi...");
-  WiFi.begin(ssid, pass);
-  while (WiFi.status() != WL_CONNECTED) {
-    delay(500);
-    Serial.print(".");
-  }
-  Serial.println("\nWiFi connected");
-  Serial.print("IP Address: ");
-  Serial.println(WiFi.localIP());
-}
-
-void mqttSetup() {
-  MQTTclient.setServer(mqttServerIP, 1883);
-  MQTTclient.setCallback(mqttCallback);
-  while (!MQTTclient.connected()) {
-    Serial.println("Connecting to MQTT broker...");
-    if (MQTTclient.connect(deviceID)) {
-      Serial.println("Connected to MQTT broker");
-      MQTTclient.subscribe(DeviceTopic);
-    } else {
-      Serial.print("MQTT connection failed, state=");
-      Serial.println(MQTTclient.state());
-      delay(5000);
-    }
-  }
-}
-
-void updateLEDs()
+void setup()
 {
-  // Check if the current status has changed from the previous status
-  if (wifiConnected != previousWifiStatus || mqttConnected != previousMqttStatus)
-  {
-    // Update the LEDs based on the current connection status
-    if (!wifiConnected)
-    {
-      allonehue(CRGB::Purple); // Purple indicates no WiFi
-    }
-    else if (!mqttConnected)
-    {
-      allonehue(CRGB::Blue); // Blue indicates WiFi is connected but MQTT is not
-    }
-    else
-    {
-      allonehue(CRGB::Red); // Red indicates both WiFi and MQTT are connected
-    }
 
-    // Update the previous status variables
-    previousWifiStatus = wifiConnected;
-    previousMqttStatus = mqttConnected;
-  }
-}
-
-void mqttLoop() {
-  if (!MQTTclient.connected()) {
-    mqttConnected = false;
-    if (millis() - lastMQTTAttempt >= mqttTimeout) {
-      mqttTimedOut = true;
-      Serial.println("MQTT reconnection timed out.");
-      return;
-    }
-    mqttSetup();
-    lastMQTTAttempt = millis(); // Update last MQTT attempt time
-  } else {
-    mqttConnected = true;
-    mqttTimedOut = false;
-    MQTTclient.loop();
-  }
-}
-
-void mqttCallback(char* thisTopic, byte* message, unsigned int length) {
-  Serial.print("Message arrived [");
-  Serial.print(thisTopic);
-  Serial.print("] ");
-  Serial.println("Message: ");
-  
-  // Convert byte array to C-style string
-  char messageArrived[length + 1];
-  memcpy(messageArrived, message, length);
-  messageArrived[length] = '\0'; // Null-terminate the string
- 
-  for (unsigned int i = 0; i < length; i++) {
-    messageArrived[i] = tolower(messageArrived[i]);
-  }
-
-  // Act upon the message received
-  if (strcasecmp(messageArrived, "solve") == 0) {
-    onSolve();
-  }
-  else if (strcasecmp(messageArrived, "reset") == 0) {
-    onReset();
-  }
-  else {
-    Serial.print("Message Received: ");
-    Serial.println(messageArrived);
-    Serial.println(); 
-  }
-}
-
-void checkWiFi() {
-  if (WiFi.status() != WL_CONNECTED) {
-    wifiConnected = false;
-    if (millis() - lastWiFiAttempt >= wifiTimeout) {
-      wifiTimedOut = true;
-      Serial.println("WiFi reconnection timed out.");
-      return;
-    }
-    WiFi.reconnect();
-    lastWiFiAttempt = millis();
-  } else {
-    wifiConnected = true;
-    wifiTimedOut = false;
-  }
-}
-
-void setup() {
-  FastLED.addLeds<WS2812B, 14, GRB>(leds, NUM_LEDS);
-  FastLED.setBrightness(LedBright);
-
-  //Initialize serial and wait for port to open:
-  Serial.begin(9600);
-  while (!Serial) {
-    ; // wait for serial port to connect. Needed for native USB port only
-  }
-
+  // Initialize serial and wait for port to open:
+  Serial.begin(115200);
+  Serial.printf("Reset reason: %d\n", (int)esp_reset_reason());
   // Setup the WiFi and MQTT services
   wifiSetup();
   delay(500); // Slow down the output
@@ -236,170 +94,204 @@ void setup() {
   delay(500); // Slow down the output
 
 #ifdef DEBUG
-  // Initialize serial communications channel with the PC
-  Serial.begin(9600);
-#endif
-#ifdef DEBUG
   Serial.println("Sterilizer initializing");
   delay(250); // Slow down the output
 #endif
 
+  // Setup OTA functionality
+
   // Set the Rotary switch pin as input
   pinMode(Rotary, INPUT_PULLUP);
+  Serial.println("Rotary switch pin set as input with pull-up resistor");
+  delay(500); // Slow down the output
 
   // Set the relay pins as output and ensure locks are magnetized and pump/flames are off
   pinMode(Flames, OUTPUT);
   pinMode(Pump, OUTPUT);
   pinMode(MagLock, OUTPUT);
+  Serial.println("Relay pins set as output");
+  delay(500); // Slow down the output
+
+  Serial.print("Rotary pin state at startup: ");
+  Serial.println(digitalRead(Rotary) == LOW ? "LOW (Solved)" : "HIGH (Unsolved)");
 
   digitalWrite(Flames, LOW);
+  Serial.println("Flames turned off");
+  delay(500); // Slow down the output
   digitalWrite(Pump, LOW);
-  digitalWrite(MagLock, LOW);
+  Serial.println("Pump turned off");
+  delay(500); // Slow down the output
+  digitalWrite(MagLock, HIGH);
+  Serial.println("MagLock set to HIGH (locked)");
+  delay(500); // Slow down the output
 
-  looper( CRGB::Green);
-  millisdelay(500);
-  looper( CRGB::Blue);
-  millisdelay(500);
-  looper( CRGB::Red);
-  millisdelay(500);
-
-  allonehue( CRGB::Red);                                        // LED turn all  red
-  delay(500);
-}
-
-void loop() {
-  checkWiFi();
-  mqttLoop();
-  updateLEDs();
-
-  // Switch action based on the current state of the puzzle
-  switch(puzzle) {
-    {
-    case Initializing:
-    puzzle = Running;
-    break;
-    }
-    case Running:
-    {
-      if (digitalRead(Rotary) == LOW) {
-        onSolve();
-        Serial.print(F("Sterilizer Solved!"));
-      }
-      break;
-    }
-
-  case Solved: 
-    {
-    // Trigger the Maglock
-    allonehue( CRGB:: Green);
-    digitalWrite(MagLock, HIGH);
-    digitalWrite(Pump, LOW);
-    digitalWrite(Flames, LOW);
-    break; 
-    }
-  }
-}
-
-void onSolve () {
 #ifdef DEBUG
-  Serial.println("Sterilizer has just been solved!");
+  Serial.println("LED's initializing");
 #endif
 
-  // Trigger the relay for the flames
-  digitalWrite(Flames, HIGH);
-  // Delay 5 seconds
-  delay(5000);
-  // Trigger the relay for the pump
-  digitalWrite(Pump, HIGH);
-  for (int x=0; x<6; x++)
+  leds.begin();                  // Initialize the NeoPatterns object
+  leds.setBrightness(LedBright); // Set the brightness of the LEDs
+
+  leds.ActivePattern = none;
+  leds.Interval = 100;           // arbitrary safe default
+  leds.lastUpdate = millis();    // "now" so Update() won't run anything accidentally
+
+  // Cycle the lights blue
+  for (int x = 0; x < NUM_LEDS; x++)
+  {
+    leds.setPixelColor(x, leds.Color(0, 0, 255)); // Set each LED to blue
+  }
+  leds.show(); // Update the strip to show the blue color
+  delay(500);
+
+  // Cycle the lights off
+  for (int x = 0; x < NUM_LEDS; x++)
+  {
+    leds.setPixelColor(x, leds.Color(0, 0, 0)); // Set each LED to off
+  }
+  leds.show(); // Update the strip to show the off state
+  delay(500);
+  leds.ColorSet(leds.Color(255, 0, 0), 0, NUM_LEDS); // Set all LEDs to red
+  leds.show();                                       // Update the strip to show the red color
+  delay(500);
+  Serial.println("Sterilizer setup complete. Lights should be Red.");
+}
+
+void loop()
 {
-  looper( CRGB::Blue );
-  //Serial.println("Blue Loop ");
-  //Serial.print(x);
+  checkWiFi();
+  mqttLoop();
+
+  // Check the state of the rotary switch
+  #ifdef DEBUG
+  //Serial.print("Rotary switch pin state: ");
+  //Serial.println(digitalRead(Rotary) == LOW ? "LOW (Solved)" : "HIGH (Unsolved)");
+
+  #endif
+  // Switch action based on the current state of the puzzle
+  switch (puzzle)
+  {
+    case Initializing:{
+      puzzle = Running;
+      break;
+    }
+  case Running:
+  {
+    if (digitalRead(Rotary) == LOW && !solveTriggered && millis() - lastSolveAttempt > debounceTime)
+    {
+      lastSolveAttempt = millis();
+      solveTriggered = true; // Set the flag to indicate solve sequence has been triggered
+      onSolve();
+      Serial.println(F("Sterilizer Solved!"));
+    }
+    else if (solveTriggered)
+    {
+      onSolve(); // If the solve sequence has been triggered, run the solve function
+    }
+    break;
+  }
+  case Solved:
+  {
+    break;
+  }
+  }
+  
+  leds.Update(); // Update the LED pattern
 }
-  // Trigger the Maglock
-  allonehue( CRGB:: Green);
-  digitalWrite(MagLock, HIGH);
-  digitalWrite(Pump, LOW);
-  digitalWrite(Flames, LOW);
 
+void onSolve()
+{
+  if (solveStart == 0)
+  {        
+    #ifdef DEBUG
+    Serial.println("Starting solve sequence...");
+    #endif
+    puzzle = Running;
+    solveStart = millis();      // Start the timer
+    solveTriggered = true; // Set the flag to indicate solve sequence has been triggered
+    digitalWrite(Flames, HIGH); // Turn on flames
+    #ifdef DEBUG
+    Serial.println("Flames turned on");
+    #endif
 
-  // Publish a message to the MQTT broker
-  MQTTclient.publish(hostTopic, "Sterilizer puzzle has been solved!");
+    }
+  
+  unsigned long elapsed = millis() - solveStart;
+   
+    if (elapsed >= 2000 && !ledSequenceStarted)
+    {                           // After 2 seconds
+      digitalWrite(Pump, HIGH); // Turn on pump
+      #ifdef DEBUG
+      Serial.println("Pump turned on");
+      #endif
+      // Set color effect while pump is on
+      leds.ColorSet(leds.Color(0, 0, 255), 0, NUM_LEDS); // Blue color leds                                       
+      // Update the LED pattern
+      leds.show();
+      ledSequenceStarted = true; // Set the flag to indicate the LED sequence has started
+    }
 
-  // Update the global puzzle state
-  puzzle = Solved;
+    if (elapsed >= 7000)
+    {                          // After 7 seconds total
+      digitalWrite(Pump, LOW); // Turn off pump
+      #ifdef DEBUG
+      Serial.println("Pump turned off");
+      #endif
+      digitalWrite(Flames, LOW); // Turn off flames
+      #ifdef DEBUG
+      Serial.println("Flames turned off");
+      #endif
+      leds.ColorSet(leds.Color(0, 255, 0), 0, NUM_LEDS); // Set all LEDs to green
+      #ifdef DEBUG
+      Serial.println("LEDs set to green");
+      #endif
+      leds.show(); // Update the strip to show the green color
+      delay(500); // Allow time for the LEDs to show the green color
+      onUnlock();  // Unlock the maglock
+      Serial.println("About to publish to MQTT...");
+      MQTTclient.publish(HostTopic, "Sterilizer puzzle has been solved! Awaiting Reset.", true);
+      puzzle = Solved; // Update puzzle state
+      solveStart = 0;
+      solveTriggered = false;
+      Serial.println("Sterilizer puzzle solved and published to MQTT.");
+    }
 }
 
-void onReset() {
+void onReset()
+{
 #ifdef DEBUG
   Serial.println("Sterilizer has just been reset!");
 #endif
-  // Lock the lock, turn off flames, and turn off pump
+
   digitalWrite(Pump, LOW);
   digitalWrite(Flames, LOW);
-  digitalWrite(MagLock, LOW);
+  onLock(); // Lock the maglock
+  leds.ColorWipe(leds.Color(0, 255, 0), 50, 0, NUM_LEDS); // Green color wipe
 
+  unsigned long resetStart = millis();
+  while (millis() - resetStart < 1500) {
+    leds.Update();
+    delay(1);                       // <— yield to watchdog
+  }
 
+  leds.ActivePattern = none;        // <— stop the running pattern
+  leds.ColorSet(leds.Color(255,0,0), 0, NUM_LEDS); // solid red
+  leds.show();
 
-  looper( CRGB::Green);
-  millisdelay(500);
-  looper( CRGB::Blue);
-  millisdelay(500);
-  looper( CRGB::Red);
-  millisdelay(500);
-
-
-  allonehue(CRGB::Red);                                        // LED turn all  red
-  delay(500);
-
-
-  // Publish a message to the MQTT broker
-  MQTTclient.publish(hostTopic, "Sterilizer has been reset!");
-
-  // Update the globale puzzle state
+  MQTTclient.publish(HostTopic, "Sterilizer has been reset!", true);
+  solveTriggered = false;
+  ledSequenceStarted = false;
+  solveStart = 0;
   puzzle = Running;
 }
 
-void looper ( CRGB themainhue ) {
+void onLock()
+{
 
-  // First slide the led in one direction
-  for (int i = 0; i < NUM_LEDS ; i++) {
-    leds[i] = themainhue;
-    FastLED.show();
-    fadeall();
-    delay(50);
-  }
-  // Now go in the other direction
-  for (int i = (NUM_LEDS) - 1; i >= 0; i--) {
-    leds[i] = themainhue;
-    FastLED.show();
-    fadeall();
-    delay(50);
-  }
+  digitalWrite(MagLock, HIGH); // Lock the maglock
 }
 
-void fadeall() {
-
-  for (int i = 0; i < NUM_LEDS ; i++) {
-    leds[i] = CRGB::Black;
-
-  }
+void onUnlock()
+{
+  digitalWrite(MagLock, LOW); // Unlock the maglock
 }
-
-void allonehue ( CRGB thehue){
-  for (int i = 0; i < NUM_LEDS ; i++)
-  {
-    leds[i] = thehue;
-  }
-  FastLED.show();
-}
-
-void millisdelay(long intervaltime){
-  long thetimenow = millis();
-  while (millis() < thetimenow + intervaltime)
-  {
-    // nothing but wait
-  }
-}
-
