@@ -26,6 +26,7 @@
 // Includes
 #include <WiFiFunctions.h>
 #include <Arduino.h>
+#include <ArduinoOTA.h>
 #include "esp_secrets.h"
 #include <SPI.h>
 #include "MqttCommandLookup.h"
@@ -52,6 +53,8 @@ void mqttSetup();
 void mqttLoop();
 void wifiSetup();
 void checkWiFi();
+void setupOTA();
+void handleOTA();
 void onLock();
 void onUnlock();
 
@@ -89,6 +92,7 @@ void setup()
   Serial.printf("Reset reason: %d\n", (int)esp_reset_reason());
   // Setup the WiFi and MQTT services
   wifiSetup();
+  setupOTA();
   delay(500); // Slow down the output
   mqttSetup();
   delay(500); // Slow down the output
@@ -160,6 +164,7 @@ void setup()
 void loop()
 {
   checkWiFi();
+  handleOTA();
   mqttLoop();
 
   // Check the state of the rotary switch
@@ -270,6 +275,7 @@ void onReset()
 
   unsigned long resetStart = millis();
   while (millis() - resetStart < 1500) {
+    handleOTA();
     leds.Update();
     delay(1);                       // <— yield to watchdog
   }
@@ -294,4 +300,54 @@ void onLock()
 void onUnlock()
 {
   digitalWrite(MagLock, LOW); // Unlock the maglock
+}
+
+void setupOTA()
+{
+  ArduinoOTA.setHostname(deviceID);
+
+#ifdef SECRET_OTA_PASS
+  ArduinoOTA.setPassword(SECRET_OTA_PASS);
+#endif
+
+  ArduinoOTA
+      .onStart([]() {
+        const char *type = (ArduinoOTA.getCommand() == U_FLASH) ? "sketch" : "filesystem";
+        Serial.print("OTA update starting: ");
+        Serial.println(type);
+
+        digitalWrite(Pump, LOW);
+        digitalWrite(Flames, LOW);
+      })
+      .onEnd([]() {
+        Serial.println("\nOTA update complete");
+      })
+      .onProgress([](unsigned int progress, unsigned int total) {
+        Serial.printf("OTA progress: %u%%\r", (progress * 100) / total);
+      })
+      .onError([](ota_error_t error) {
+        Serial.printf("OTA error[%u]: ", error);
+        if (error == OTA_AUTH_ERROR)
+          Serial.println("auth failed");
+        else if (error == OTA_BEGIN_ERROR)
+          Serial.println("begin failed");
+        else if (error == OTA_CONNECT_ERROR)
+          Serial.println("connect failed");
+        else if (error == OTA_RECEIVE_ERROR)
+          Serial.println("receive failed");
+        else if (error == OTA_END_ERROR)
+          Serial.println("end failed");
+      });
+
+  ArduinoOTA.begin();
+  Serial.print("OTA ready. Hostname: ");
+  Serial.println(deviceID);
+}
+
+void handleOTA()
+{
+  if (WiFi.status() == WL_CONNECTED)
+  {
+    ArduinoOTA.handle();
+  }
 }

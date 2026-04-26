@@ -2,6 +2,7 @@
 
 #include "esp_secrets.h"
 #include <WiFi.h>
+#include <ArduinoOTA.h>
 #include <SPI.h>
 #include <PubSubClient.h>
 #include "MqttCommandLookup.h" // Command lookup table header
@@ -147,7 +148,11 @@ void mqttSetup() {
             Serial.print("MQTT connection failed, state=");
             Serial.println(MQTTclient.state());
             Serial.println("Retrying in 5 seconds...");
-            delay(5000);
+            unsigned long retryStart = millis();
+            while (millis() - retryStart < 5000) {
+                ArduinoOTA.handle();
+                delay(10);
+            }
         }
     }
 }
